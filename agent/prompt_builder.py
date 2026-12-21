@@ -5,6 +5,7 @@ with memory and ephemeral prompts.
 """
 
 import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -20,6 +21,7 @@ from hermes_constants import (
     get_hermes_home, get_scratch_dir, get_skills_dir, is_wsl, reset_hermes_home_override, set_hermes_home_override,
 )
 
+from agent.cache_bounds import publish_lru
 from agent.model_metadata import CHARS_PER_TOKEN
 from agent.runtime_cwd import resolve_agent_cwd
 from agent.skill_utils import (
@@ -86,6 +88,13 @@ def _read_text_with_timeout(
     return None
 
 
+# Context rules are fixed at import; cache only clean digests.
+_CLEAN_CONTEXT_DIGESTS_MAX = 128
+_MAX_CACHEABLE_CONTEXT_CHARS = 256 * 1024
+_CLEAN_CONTEXT_DIGESTS: OrderedDict[bytes, None] = OrderedDict()
+_CLEAN_CONTEXT_LOCK = threading.Lock()
+
+
 def _scan_context_content(content: str, filename: str, *, user_authored: bool = False) -> str:
     """Scan a context file (AGENTS.md, .cursorrules, SOUL.md) for injection; matches are BLOCKED.
 
@@ -103,8 +112,18 @@ def _scan_context_content(content: str, filename: str, *, user_authored: bool = 
     """
     # A leading UTF-8 BOM is a Windows-editor artifact, not an injection.
     content = content.removeprefix("\ufeff")
+    digest = None
+    if len(content) <= _MAX_CACHEABLE_CONTEXT_CHARS:
+        digest = hashlib.sha256(content.encode("utf-8", "surrogatepass")).digest()
+        with _CLEAN_CONTEXT_LOCK:
+            if digest in _CLEAN_CONTEXT_DIGESTS:
+                _CLEAN_CONTEXT_DIGESTS.move_to_end(digest)
+                return content
     findings = _scan_for_threats(content, scope="context")
     if not findings:
+        if digest is not None:
+            with _CLEAN_CONTEXT_LOCK:
+                publish_lru(_CLEAN_CONTEXT_DIGESTS, digest, None, _CLEAN_CONTEXT_DIGESTS_MAX)
         return content
     if user_authored:
         logger.warning("Context file %s matched injection pattern(s) %s; loaded anyway because it is the "
@@ -661,11 +680,10 @@ DEVELOPER_ROLE_MODELS = ("gpt-5", "codex")
 
 # The renderer works even when a terminal session has no Desktop tools pinned.
 DESKTOP_REPLY_HINT = (
-    "You are chatting inside the Hermes desktop app, a graphical chat surface. Markdown renders with full GitHub "
-    "flavor (tables, syntax-highlighted code, math via $...$, task lists, callouts). Deliver files by writing "
-    "MEDIA:/absolute/path/to/file — any file type: images/audio/video render inline, everything else becomes a "
-    "card with Download and preview buttons. Remote image URLs render via ![alt](url); local files ONLY via MEDIA: "
-    "(local markdown images are blocked)."
+    "Hermes app chat (desktop, web or mobile). For setup, give one plain next step; skip internals unless "
+    "needed or requested. GitHub Markdown renders (tables, highlighted code, $...$ math, tasks, callouts). "
+    "Local files ONLY via MEDIA:/absolute/path/to/file (local Markdown images blocked): images/audio/video "
+    "inline, others as cards with Download and preview. Remote images: ![alt](url)."
 )
 
 # Hints for core surfaces only. A messaging platform's hint ships with its plugin
@@ -1445,7 +1463,7 @@ def _build_skills_system_prompt_inner(
     # Plugin-registered skills (ctx.register_skill) are registry state, not files under any scanned
     # root — the snapshot manifest can't see them change, so they participate in the cache key.
     plugin_rows = _plugin_skill_prompt_rows(disabled, available_tools, available_toolsets, _platform_hint or None)
-    # Managed gateway guides come from a cache the turn-start refresh rewrites, so they key the LRU too.
+    # Managed gateway guides follow the cached token's flags claim, which a refresh changes, so they key the LRU too.
     from tools.gateway_skills import cached_gateway_skill_rows
     gateway_rows = cached_gateway_skill_rows(disabled) if include_gateway_guides else []
     # Skill files are part of the key: another process (a hub install in a second terminal, the curator
