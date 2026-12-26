@@ -108,6 +108,8 @@ Plugins add `plugin.<plugin_id>.<name>` methods (`ctx.register_rpc`) and session
 
 `session.active_list`, `session.activate`, and `session.close` are the live-session controls of a standalone `tui_gateway` process (stdio or its own WebSocket). On the shared gateway, `session.activate` and `session.close` are refused: use `session.resume` and `session.detach`. Use `session.list` for saved conversations.
 
+To show how long a running turn has taken, read `turn_started_at`: epoch seconds of the turn's start, `null` while the session is idle. It keeps one value for the whole turn, across reconnects and activity heartbeats. `started_at` beside it is when the session was created. `session.active_list` rows, `session.resume` (top level and `info`) and `session.info` carry it, and so do the rows of `GET /api/sessions`, `GET /api/profiles/sessions` and `GET /api/sessions/{id}`. Treat a missing field, or `null` on a running session, as an unknown start.
+
 On the shared gateway's `hermes-gateway-v1` socket, a session picker reads stored conversations without attaching: `session.list` takes a `workspace` folder filter and, with `picker: true`, returns each row's `preview`, `last_reply`, `cwd`, `git_branch`, `workspace`, `last_active_at` and `pinned`; with `scope: "stored"` it also takes a `query` (title or id text) and pages with `cursor` / `next_cursor` (capability `session-list-cursor-v1`); `session.transcript({session_id, subagent_id?, cursor?, limit?, order?})` pages a conversation's display rows across its compression lineage from the oldest or the newest, each compaction handoff a `row_kind: "compaction"` row at its position (`{rows, next_cursor, reset}`, opaque cursor, at most 2 MiB a page); an oldest-order cursor also polls for rows written since (`reset: true` when the rows it covered changed shape), and `subagent_id` reads a delegated child of the session. None of them subscribes the caller or starts an agent. Details: [Gateway local sessions](./gateway-local-sessions.md).
 
 Within one authenticated gateway, resuming or activating a live session attaches another event subscriber rather than replacing the previous connection. Streaming and terminal events go to all attached clients; disconnecting one client does not end a session another client is viewing. Existing submit exclusivity and configured busy-input policy remain in force. Attached clients can steer the session's subagents. This does not enable independent gateway processes to write the same session, nor does it imply durable prompt admission across an owner restart.
@@ -188,13 +190,14 @@ Endpoints:
 ```
 POST /v1/chat/completions        OpenAI Chat Completions (streaming via SSE)
 POST /v1/responses               OpenAI Responses API (stateful)
-POST /v1/runs                    Start a run, returns run_id (202)
+POST /v1/runs                    Start a run, returns run_id (202); optional if_busy: queue|steer|interrupt
 GET  /v1/runs/{id}               Run status
 GET  /v1/runs/{id}/events        SSE stream of lifecycle events
 POST /v1/runs/{id}/approval      Resolve a pending approval
 POST /v1/runs/{id}/steer         Inject mid-run guidance at the next tool boundary
 POST /v1/runs/{id}/resolve-unknown Acknowledge an exact restart-unknown admission
 POST /v1/runs/{id}/stop          Interrupt the run
+POST /v1/runs/{id}/cancel        Withdraw a still-queued run (409 run_not_cancellable otherwise)
 GET  /v1/capabilities            Machine-readable feature flags
 GET  /v1/models                  Lists hermes-agent
 GET  /api/model/options          Provider-aware picker inventory
@@ -231,6 +234,14 @@ Use `/v1/models` for OpenAI-client compatibility. Use `/api/model/options` or
 `model.options` when you are building a Hermes-aware model picker.
 
 `POST /v1/runs/{id}/steer` is the HTTP equivalent of Hermes `/steer`: it does not create a new user turn or immediately rewrite the assistant output already in flight. Instead, the text is appended to the live run and becomes visible to the agent after the next tool boundary, so it can course-correct without discarding the current tool-calling loop.
+
+A client that wants to steer or replace a turn it has not seen a `run_id` for yet sends the next
+message as its own run with `if_busy`: `steer` folds the text into the session's running turn
+(`delivery: "steered"`), `interrupt` stops the running turn while keeping this run's FIFO queue
+position (`delivery: "interrupted"`), `queue`
+waits (`delivery: "queued"`) and can be withdrawn with `POST /v1/runs/{id}/cancel` while it still
+waits. An absent `if_busy` keeps the previous behaviour (wait in the session queue, no `delivery`
+field). Details: [API Server](../user-guide/features/api-server#busy-sessions-if_busy).
 
 `/v1/runs/{id}/steer` is only accepted while the run status is `running`. Queued, approval-paused, stopping, cancelled, failed, and completed runs return `409 run_not_accepting_steer`, even if the server still retains internal agent references during cooperative shutdown.
 

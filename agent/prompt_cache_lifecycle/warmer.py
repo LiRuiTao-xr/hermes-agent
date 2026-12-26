@@ -442,7 +442,7 @@ class PromptCacheWarmer:
         consumes the spent budget (the stretch compacts once; an attempt that commits nothing is not
         retried; at a release the live run is cancelled, so no keep-alive goes out after it) and
         ``"offload"`` marks the stretch offloaded. The owner runs that action (compact through the
-        normal pipeline, offload through ``turn_proactive_prune.offload_cold_history``); nothing is
+        normal pipeline, offload through ``agent.compaction.stubs.offload_cold_history``); nothing is
         sent after either until the next user message."""
         with self._lock:
             action = self.edge_decision(releasing=releasing, now=now).action
@@ -1180,9 +1180,11 @@ def reset_prompt_cache_session(agent: Any) -> None:
     latches no longer apply (its turn counter restarts, so a kept budget would be mistaken for the new
     chat's), and an adaptive ``auto`` tier starts on 5m again. Compaction keeps the session, the miss and
     the tier with it."""
+    from agent.prompt_cache_lifecycle.miss import reset_miss_ledger
     from agent.prompt_cache_lifecycle.tier import reset_cache_tier
 
     reset_cache_tier(agent)
+    reset_miss_ledger(agent)  # the miss history follows its chat, never the reused agent
     warmer = getattr(agent, "_prompt_cache_warmer", None)
     if warmer is not None:
         warmer.cancel("session reset")
